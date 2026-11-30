@@ -5,3 +5,5 @@
 # https://translate.discourse.org/
 
 sv:
+  docker_manager:
+    title: "Uppdateringshanteraren för Discourse"
