@@ -8,12 +8,50 @@ sv:
   js:
     admin:
       docker:
+        all_up_to_date: "Allt uppdaterat"
+        checking: "Söker efter ny version…"
+        commits:
+          one: "%{count} ny commit"
+          other: "%{count} nya commits"
+        everything_up_to_date: "Allt är redan uppdaterat"
+        forked_plugin: "Officiell insticksmodul från en kodförgrening"
         last_updated: "Senast uppdaterat:"
+        latest_version: "Senaste version:"
+        main_branch_warning: "<b>VARNING:</b> Din Discourse-installation följer grenen 'main', som kan vara instabil. <a href='%{url}'>Vi rekommenderar att du i stället följer grenen 'latest'</a>."
+        navigation:
+          processes: Processer
+          versions: Versioner
+        new_version_available: "Ny version tillgänglig!"
+        official_plugin: "Officiell insticksmodul"
+        outdated_image_header: "Du kör en gammal version av Discourse-containeravbildningen"
+        outdated_image_info: "Uppdateringar via webbgränssnittet är inaktiverade tills du kör den senaste containeravbildningen. Logga in på servern via SSH och kör:"
+        outdated_image_link: "Mer information på vår supportwebbplats"
         outdated_notice: "Din Discourse-installation är föråldrad."
+        perform_update: "Klicka här för att uppdatera."
+        repo_newest_version: "%{name} har redan den senaste versionen."
+        repository: "Kodförråd"
+        reset_update: "Återställ uppdateringen"
+        reset_warning: "VARNING: Återställ bara uppdateringar som har misslyckats och inte körs. Det här avbryter INTE pågående ombyggnader av containrar och ska bara användas som en sista utväg."
+        start_updating: "Starta uppdateringen"
         status: "Status"
+        up_to_date: "Aktuell"
         update_action: "Uppdatera"
+        update_all: "Uppdatera allt"
+        update_error: "Tyvärr uppstod ett fel när Discourse skulle uppdateras. Kontrollera loggarna nedan."
+        update_everything: "Uppdatera allt"
+        update_repo: "Uppdatera %{name}"
+        update_successful: "Uppdateringen slutfördes!"
+        update_tab: "Uppdatera Discourse"
+        update_title: "Uppdateringar"
+        update_description: "Uppdatera Discourse och visa aktiva processer."
         updating: "Uppdaterar…"
         repo:
           name: "Namn"
+          commit_hash: "Incheckningshash"
           last_updated: "Senast uppdaterad"
+          latest_version: "Senaste version"
           status: "Status"
+      logs:
+        staff_actions:
+          actions:
+            discourse_update: "Uppdaterades till den senaste versionen"
