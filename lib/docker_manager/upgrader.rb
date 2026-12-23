@@ -6,6 +6,25 @@ require_relative "unicorn_adapter"
 require_relative "pitchfork_adapter"
 
 class DockerManager::Upgrader
+  # Plugin paths the asset build never reads. When a plugin upgrade only
+  # touches these, it needs migrations and a restart but no gems, JS packages
+  # or precompile. plugin.rb is left out because it can register assets.
+  RUNTIME_ONLY_PATHS = [
+    %r{\Aapp/(?!assets/)},
+    %r{\Alib/.+\.(rb|rake)\z},
+    %r{\Aconfig/.+\.rb\z},
+    %r{\Aconfig/settings\.yml\z},
+    %r{\Aconfig/locales/server\.[^/]+\.yml\z},
+    %r{\Adb/},
+    %r{\Aspec/},
+    %r{\A\.github/},
+    %r{\A[^/]+\.md\z},
+  ]
+
+  # Below this, the web server is cycled and scaled down to one worker before
+  # gems, JS packages and assets are built.
+  MIN_AVAILABLE_MEMORY_FOR_BUILD = 2.gigabytes
+
   attr_reader :web_server
 
   delegate :min_workers, :server_name, :launcher_pid, :master_pid, :workers, to: :web_server
@@ -54,18 +73,9 @@ class DockerManager::Upgrader
     end
 
     percent(5)
-
-    log("Cycling #{server_name}, to free up memory")
-    web_server.reload
-
-    percent(10)
     reloaded = false
-    num_workers_spun_down = workers.size - min_workers
-
-    if num_workers_spun_down.positive?
-      log "Stopping #{num_workers_spun_down} #{server_name} worker(s), to free up memory"
-      web_server.scale_down_workers(num_workers_spun_down)
-    end
+    num_workers_spun_down = 0
+    previous_commits = @repos.to_h { |repo| [repo, repo.latest_local_commit] }
 
     # HEAD@{upstream} is just a fancy way how to say origin/main (in normal case)
     # see http://stackoverflow.com/a/12699604/84283
@@ -98,41 +108,54 @@ class DockerManager::Upgrader
       percent(20 * (index + 1) / @repos.size)
     end
 
-    run("bundle install --retry 3 --jobs 4")
-    run("if [ -f yarn.lock ]; then yarn install; else CI=1 pnpm install; fi")
-    begin
-      run("LOAD_PLUGINS=0 bundle exec rake plugin:pull_compatible_all")
-    rescue RuntimeError
-      log "Unable checkout compatible plugin versions"
+    core_upgrade = @repos.any?(&:core?)
+    # Core is unchanged when only plugins are upgraded, so its gems are already
+    # installed and compatible plugin versions can be settled before deciding
+    # whether anything needs building.
+    pull_compatible_plugins if !core_upgrade
+    build_assets = core_upgrade || !runtime_only_changes?(previous_commits)
+
+    if build_assets
+      num_workers_spun_down = free_memory_for_build
+      run("bundle install --retry 3 --jobs 4")
+      run("if [ -f yarn.lock ]; then yarn install; else CI=1 pnpm install; fi")
+      pull_compatible_plugins if core_upgrade
     end
     percent(30)
     run("SKIP_POST_DEPLOYMENT_MIGRATIONS=1 bundle exec rake multisite:migrate")
     percent(40)
-    log("*** Bundling assets. This will take a while *** ")
-    run("bundle exec rake themes:update assets:precompile")
 
     using_s3_assets =
       ENV["DISCOURSE_USE_S3"] && ENV["DISCOURSE_S3_BUCKET"] && ENV["DISCOURSE_S3_CDN_URL"]
 
-    run("bundle exec rake s3:upload_assets") if using_s3_assets
+    if build_assets
+      log("*** Bundling assets. This will take a while *** ")
+      run("bundle exec rake themes:update assets:precompile")
+      run("bundle exec rake s3:upload_assets") if using_s3_assets
+    else
+      log("Only server code changed, skipping gems, JS packages and asset compilation")
+      run("bundle exec rake themes:update")
+    end
 
     percent(80)
     web_server.reload
     reloaded = true
 
-    # Flush nginx cache here - this is not critical, and the rake task may not exist yet - ignore failures here.
-    percent(85)
-    begin
-      run("bundle exec rake assets:flush_sw")
-    rescue RuntimeError
-      log "WARNING: Unable to flush service worker file"
+    if build_assets
+      # Flush nginx cache here - this is not critical, and the rake task may not exist yet - ignore failures here.
+      percent(85)
+      begin
+        run("bundle exec rake assets:flush_sw")
+      rescue RuntimeError
+        log "WARNING: Unable to flush service worker file"
+      end
     end
 
     percent(90)
     log("Running post deploy migrations")
     run("bundle exec rake multisite:migrate")
 
-    run("bundle exec rake s3:expire_missing_assets") if using_s3_assets
+    run("bundle exec rake s3:expire_missing_assets") if build_assets && using_s3_assets
 
     log_version_upgrade
     percent(100)
@@ -268,7 +291,46 @@ class DockerManager::Upgrader
     )
   end
 
+  def self.available_memory
+    kilobytes = File.read("/proc/meminfo")[/^MemAvailable:\s+(\d+) kB/, 1]
+    kilobytes.to_i.kilobytes if kilobytes
+  rescue Errno::ENOENT
+    nil
+  end
+
   private
+
+  def pull_compatible_plugins
+    run("LOAD_PLUGINS=0 bundle exec rake plugin:pull_compatible_all")
+  rescue RuntimeError
+    log "Unable checkout compatible plugin versions"
+  end
+
+  def runtime_only_changes?(previous_commits)
+    @repos.all? do |repo|
+      files = repo.changed_files(previous_commits[repo])
+      files && files.all? { |file| RUNTIME_ONLY_PATHS.any? { |pattern| pattern.match?(file) } }
+    end
+  end
+
+  # Returns how many workers were stopped, so a failed upgrade can restore them.
+  def free_memory_for_build
+    available = self.class.available_memory
+    if available && available >= MIN_AVAILABLE_MEMORY_FOR_BUILD
+      log("#{available / 1.megabyte} MB of memory available, keeping #{server_name} running")
+      return 0
+    end
+
+    log("Cycling #{server_name}, to free up memory")
+    web_server.reload
+
+    count = workers.size - min_workers
+    if count.positive?
+      log "Stopping #{count} #{server_name} worker(s), to free up memory"
+      web_server.scale_down_workers(count)
+    end
+    count
+  end
 
   def web_server_adapter
     if `pgrep -f '^unicorn[^_]'`.present?

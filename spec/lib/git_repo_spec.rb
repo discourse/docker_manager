@@ -27,6 +27,63 @@ RSpec.describe DockerManager::GitRepo do
     end
   end
 
+  describe "#core?" do
+    it "is true only for the Discourse checkout" do
+      expect(described_class.new(Rails.root.to_s)).to be_core
+      expect(described_class.new("#{Rails.root}/plugins/docker_manager")).not_to be_core
+    end
+  end
+
+  describe "#changed_files" do
+    around do |example|
+      Dir.mktmpdir do |dir|
+        @dir = dir
+        example.run
+      end
+    end
+
+    def git(*args)
+      Discourse::Utils.execute_command(
+        "git",
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@x",
+        *args,
+        chdir: @dir,
+      )
+    end
+
+    def commit(path)
+      FileUtils.mkdir_p(File.dirname(File.join(@dir, path)))
+      File.write(File.join(@dir, path), SecureRandom.hex)
+      git("add", ".")
+      git("commit", "-q", "-m", path)
+      git("rev-parse", "HEAD").strip
+    end
+
+    it "lists paths changed since a commit" do
+      git("init", "-q")
+      first = commit("plugin.rb")
+      commit("app/models/thing.rb")
+      commit("assets/stylesheets/thing.scss")
+
+      expect(described_class.new(@dir).changed_files(first)).to contain_exactly(
+        "app/models/thing.rb",
+        "assets/stylesheets/thing.scss",
+      )
+    end
+
+    it "returns nil when the commit is unknown or missing" do
+      git("init", "-q")
+      commit("plugin.rb")
+      repo = described_class.new(@dir)
+
+      expect(repo.changed_files("0" * 40)).to be_nil
+      expect(repo.changed_files(nil)).to be_nil
+    end
+  end
+
   context "with git repo" do
     def shallow_clone?
       clone_method == GitHelpers::CLONE_SHALLOW
