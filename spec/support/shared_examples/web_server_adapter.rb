@@ -120,16 +120,24 @@ RSpec.shared_examples "a web server adapter" do
       expect(Process).to have_received(:kill).with("USR2", launcher_pid)
     end
 
-    it "waits for original master to exit" do
-      call_count = 0
-      allow(Process).to receive(:getpgid).with(master_pid) do
-        call_count += 1
-        raise Errno::ESRCH if call_count > 2
+    it "waits until every process running the old code has exited" do
+      allow(adapter).to receive(:old_code_pids).and_return([2001, 2002])
+      checks = Hash.new(0)
+      allow(Process).to receive(:getpgid) do |pid|
+        checks[pid] += 1
+        raise Errno::ESRCH if pid == 2001 || checks[pid] > 2
         true
       end
 
       adapter.reload
       expect(adapter).to have_received(:sleep).with(2).twice
+    end
+
+    it "reads the old processes before signalling the launcher" do
+      allow(adapter).to receive(:old_code_pids).and_return([2001])
+      adapter.reload
+      expect(adapter).to have_received(:old_code_pids).ordered
+      expect(Process).to have_received(:kill).with("USR2", launcher_pid).ordered
     end
 
     it "waits for workers to respond to health check" do

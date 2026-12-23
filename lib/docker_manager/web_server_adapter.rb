@@ -35,12 +35,12 @@ module DockerManager
     def reload
       set_restart_flag
       log("Restarting #{server_name} pid: #{launcher_pid}")
-      original_master_pid = master_pid
+      old_pids = old_code_pids
       Process.kill("USR2", launcher_pid)
 
-      # Wait for the original master/monitor to exit (it will spawn a new one)
+      # Wait for every process running the old code to exit
       iterations = 0
-      while pid_exists?(original_master_pid)
+      while old_pids.any? { |pid| pid_exists?(pid) }
         iterations += 1
         break if iterations >= 60
         log("Waiting for #{server_name} to reload#{"." * iterations}")
@@ -56,6 +56,11 @@ module DockerManager
         sleep 2
       end
       clear_restart_flag
+    end
+
+    # Processes that exit once the server has restarted onto the new code.
+    def old_code_pids
+      [master_pid]
     end
 
     def set_restart_flag
