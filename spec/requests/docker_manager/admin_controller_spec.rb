@@ -11,7 +11,7 @@ RSpec.describe DockerManager::AdminController do
     end
 
     describe "when user is not an admin" do
-      it "404S" do
+      it "returns 404" do
         sign_in(Fabricate(:user))
 
         get "/admin/update"
