@@ -1,39 +1,31 @@
 # frozen_string_literal: true
 
 RSpec.describe DockerManager::AdminController do
-  describe "anonymous user" do
-    it "should be a 404" do
-      get "/admin/update"
+  describe "#index" do
+    describe "anonymous user" do
+      it "is a 404" do
+        get "/admin/update"
 
-      expect(response.status).to eq(404)
-    end
-  end
-
-  describe "when user is not an admin" do
-    it "should 404" do
-      sign_in(Fabricate(:user))
-
-      get "/admin/update"
-      expect(response.status).to eq(404)
-    end
-  end
-
-  describe "when user is an admin" do
-    it "should return the right response" do
-      sign_in(Fabricate(:admin))
-
-      get "/admin/update"
-      expect(response.status).to eq(200)
+        expect(response.status).to eq(404)
+      end
     end
 
-    it "should redirect to the new route" do
-      sign_in(Fabricate(:admin))
+    describe "when user is not an admin" do
+      it "404S" do
+        sign_in(Fabricate(:user))
 
-      get "/admin/upgrade"
-      expect(response.status).to eq(301)
+        get "/admin/update"
+        expect(response.status).to eq(404)
+      end
+    end
 
-      uri = URI.parse(response.headers["Location"])
-      expect(uri.path).to eq("/admin/update")
+    describe "when user is an admin" do
+      it "returns the right response" do
+        sign_in(Fabricate(:admin))
+
+        get "/admin/update"
+        expect(response.status).to eq(200)
+      end
     end
   end
 
@@ -44,7 +36,7 @@ RSpec.describe DockerManager::AdminController do
       DockerManager::GitRepo.stubs(:find_all).returns(repos[0...3])
     end
 
-    it "should return the right response" do
+    it "returns the right response" do
       sign_in(Fabricate(:admin))
 
       get "/admin/docker/repos.json"

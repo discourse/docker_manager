@@ -663,7 +663,7 @@ RSpec.describe DockerManager::GitRepo do
         end
       end
 
-      it "works" do
+      it "tracks the branch pinned in the compatibility file" do
         DockerManager::FallbackCompatibilityParser.expects(:find_compatible_resource).never
         expect(repo.tracking_ref).to eq("twoPointFiveBranch")
       end

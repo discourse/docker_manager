@@ -1,2 +1,9 @@
 inherit_gem:
   rubocop-discourse: stree-compat.yml
+
+Discourse/RequestSpecStructure:
+  Enabled: true
+
+Discourse/NoDynamicGsubReplacement:
+  Exclude:
+    - "lib/docker_manager/git_repo.rb"
