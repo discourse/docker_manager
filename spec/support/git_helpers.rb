@@ -63,58 +63,63 @@ module GitHelpers
       @work_path = File.join(@root_path, "work")
       @url = "file://#{@remote_path}"
 
-      if !force
-        cached = self.class.cached(initial_branch:, cache_key:, &blk)
-        FileUtils.cp_r(cached.root_path + "/.", @root_path)
-        config_path = File.join(@work_path, ".git/config")
-        File.write(config_path, File.read(config_path).sub(cached.url, @url))
-        return
+      begin
+        if !force
+          cached = self.class.cached(initial_branch:, cache_key:, &blk)
+          FileUtils.cp_r(cached.root_path + "/.", @root_path)
+          config_path = File.join(@work_path, ".git/config")
+          File.write(config_path, File.read(config_path).sub(cached.url, @url))
+          return
+        end
+
+        Dir.mkdir(@remote_path)
+        Dir.chdir(@remote_path) do
+          git "init --bare --initial-branch=#{initial_branch}"
+          File.write("config", <<~CONFIG, mode: "a")
+            [core]
+              sharedrepository = 1
+              fsync = none
+            [receive]
+              denyNonFastforwards = true
+              denyCurrentBranch = ignore
+              autogc = false
+            [uploadpack]
+              allowFilter = true
+            [gc]
+              auto = 0
+          CONFIG
+        end
+
+        Dir.mkdir(@work_path)
+        Dir.chdir(@work_path) do
+          git "init . --initial-branch=#{initial_branch}"
+          File.write(".git/config", <<~CONFIG, mode: "a")
+            [core]
+              fsync = none
+            [commit]
+              gpgsign = false
+            [maintenance]
+              auto = false
+            [gc]
+              auto = 0
+            [remote "origin"]
+              url = #{@url}
+              fetch = +refs/heads/*:refs/remotes/origin/*
+          CONFIG
+
+          File.write("README.md", "This is a git repo for testing docker_manager.")
+          File.write("version.txt", "")
+
+          git "add ."
+          git "commit -m 'Initial commit'"
+          git "push --set-upstream origin #{initial_branch}"
+        end
+
+        yield(self) if block_given?
+      rescue StandardError
+        destroy
+        raise
       end
-
-      Dir.mkdir(@remote_path)
-      Dir.chdir(@remote_path) do
-        git "init --bare --initial-branch=#{initial_branch}"
-        File.write("config", <<~CONFIG, mode: "a")
-          [core]
-            sharedrepository = 1
-            fsync = none
-          [receive]
-            denyNonFastforwards = true
-            denyCurrentBranch = ignore
-            autogc = false
-          [uploadpack]
-            allowFilter = true
-          [gc]
-            auto = 0
-        CONFIG
-      end
-
-      Dir.mkdir(@work_path)
-      Dir.chdir(@work_path) do
-        git "init . --initial-branch=#{initial_branch}"
-        File.write(".git/config", <<~CONFIG, mode: "a")
-          [core]
-            fsync = none
-          [commit]
-            gpgsign = false
-          [maintenance]
-            auto = false
-          [gc]
-            auto = 0
-          [remote "origin"]
-            url = #{@url}
-            fetch = +refs/heads/*:refs/remotes/origin/*
-        CONFIG
-
-        File.write("README.md", "This is a git repo for testing docker_manager.")
-        File.write("version.txt", "")
-
-        git "add ."
-        git "commit -m 'Initial commit'"
-        git "push --set-upstream origin #{initial_branch}"
-      end
-
-      yield(self) if block_given?
     end
 
     def destroy
@@ -251,7 +256,7 @@ module GitHelpers
   end
 
   class LocalGitRepo
-    attr_reader :path, :clone_method
+    attr_reader :path
 
     def initialize(path, clone_method)
       @path = path

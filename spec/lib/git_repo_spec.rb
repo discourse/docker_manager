@@ -90,7 +90,12 @@ RSpec.describe DockerManager::GitRepo do
           GitHelpers::RemoteGitRepo.new(initial_branch:, cache_key: remote_cache_key) do |repo|
             seed_remote_repo(repo)
           end
-        @after_remote_repo_clone.each { |callback| callback.call(remote) }
+        begin
+          @after_remote_repo_clone.each { |callback| callback.call(remote) }
+        rescue StandardError
+          remote.destroy
+          raise
+        end
         remote
       end
     end
@@ -270,11 +275,17 @@ RSpec.describe DockerManager::GitRepo do
           end
 
           describe "#update_remote!" do
-            it "fetches the correct amount of new commits" do
+            it "fetches the correct amount of new commits", :aggregate_failures do
               prepare_repos
               expect { repo.update_remote! }.to change { @local_git_repo.commit_count }.by(
                 fetch_commit_count,
               )
+              expect(repo.latest_origin_commit).to eq("44b4ef6472e902d767335c4b19d47fd7a079d7c3")
+
+              unless shallow_clone
+                expect(repo.latest_origin_tag_version).to eq("v3.1.0.beta2 +1")
+                expect(repo.commits_behind).to eq(3)
+              end
             end
           end
         end
@@ -344,11 +355,17 @@ RSpec.describe DockerManager::GitRepo do
           end
 
           describe "#update_remote!" do
-            it "fetches the correct amount of new commits" do
+            it "fetches the correct amount of new commits", :aggregate_failures do
               prepare_repos
               expect { repo.update_remote! }.to change { @local_git_repo.commit_count }.by(
                 fetch_commit_count,
               )
+
+              unless shallow_clone
+                expect(repo.latest_origin_commit).to eq("bebd76be58db951fac6abc8d4d0746951fcd1082")
+                expect(repo.latest_origin_tag_version).to eq("v3.1.0.beta2")
+                expect(repo.commits_behind).to eq(3)
+              end
             end
           end
         end
