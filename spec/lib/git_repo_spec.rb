@@ -32,59 +32,113 @@ RSpec.describe DockerManager::GitRepo do
       clone_method == GitHelpers::CLONE_SHALLOW
     end
 
-    subject(:repo) do
-      prepare_repos
-      repo = described_class.new(@local_git_repo.path)
-      repo.update_remote! unless @skip_update_remote
-      repo
-    end
+    subject(:repo) { described_class.new((@local_git_repo || shared_local_repo).path) }
 
     let!(:initial_branch) { "main" }
 
     before do
       @skip_update_remote = false
-      @local_git_repo = @remote_git_repo = nil
+      @local_git_repo = @mutable_local_path = nil
       @before_local_repo_clone = []
       @after_local_repo_clone = []
+      @after_remote_repo_clone = []
     end
 
-    after { @remote_git_repo.destroy }
+    after { FileUtils.rm_rf(@mutable_local_path) if @mutable_local_path }
+
+    def next_local_dir
+      GitHelpers.cache.next_dir
+    end
+
+    def remote_cache_key
+      Digest::SHA1.hexdigest(
+        "#{initial_branch}-" + @before_local_repo_clone.map(&:source_location).flatten.join(","),
+      )
+    end
+
+    def seed_remote_repo(repo)
+      repo.commit(
+        filename: "foo.txt",
+        commits: [
+          { content: "A", date: "2023-03-06T20:31:17Z" },
+          {
+            content: "B",
+            date: "2023-03-06T21:08:52Z",
+            tags: %w[v3.1.0.beta1 beta latest-release],
+          },
+          { content: "C", date: "2023-03-06T22:48:29Z" },
+        ],
+      )
+
+      repo.create_branches("tests-passed")
+
+      @before_local_repo_clone.each { |callback| callback.call(repo) }
+    end
+
+    def base_remote_repo
+      GitHelpers::RemoteGitRepo.cached(initial_branch:, cache_key: remote_cache_key) do |repo|
+        seed_remote_repo(repo)
+      end
+    end
+
+    def target_remote_repo
+      return base_remote_repo if @after_remote_repo_clone.empty?
+
+      key = [remote_cache_key, @after_remote_repo_clone.map(&:source_location)]
+      GitHelpers.cache.remotes[key] ||= begin
+        remote =
+          GitHelpers::RemoteGitRepo.new(initial_branch:, cache_key: remote_cache_key) do |repo|
+            seed_remote_repo(repo)
+          end
+        @after_remote_repo_clone.each { |callback| callback.call(remote) }
+        remote
+      end
+    end
+
+    def base_local_repo
+      key = [remote_cache_key, clone_method, @after_local_repo_clone.map(&:source_location)]
+      GitHelpers.cache.base_locals[key] ||= begin
+        local =
+          base_remote_repo.create_local_clone(method: clone_method, destination: next_local_dir)
+        @after_local_repo_clone.each { |callback| callback.call(local) }
+        local
+      end
+    end
+
+    def shared_local_repo
+      key = [
+        remote_cache_key,
+        clone_method,
+        @skip_update_remote,
+        @after_local_repo_clone.map(&:source_location),
+        @after_remote_repo_clone.map(&:source_location),
+      ]
+
+      GitHelpers.cache.locals[key] ||= begin
+        remote = target_remote_repo
+        local =
+          base_local_repo.copy_to(
+            next_local_dir,
+            remote_url: @after_remote_repo_clone.empty? ? nil : remote.url,
+          )
+        described_class.new(local.path).update_remote! unless @skip_update_remote
+        local
+      end
+    end
 
     def prepare_repos
-      return if @local_git_repo && @remote_git_repo
+      return if @local_git_repo
 
-      cache_key =
-        Digest::SHA1.hexdigest(
-          "#{initial_branch}-" + @before_local_repo_clone.map(&:source_location).flatten.join(","),
+      remote = target_remote_repo
+      @mutable_local_path = Dir.mktmpdir
+      @local_git_repo =
+        base_local_repo.copy_to(
+          @mutable_local_path,
+          remote_url: @after_remote_repo_clone.empty? ? nil : remote.url,
         )
-
-      @remote_git_repo =
-        GitHelpers::RemoteGitRepo.new(initial_branch:, cache_key:) do |repo|
-          repo.commit(
-            filename: "foo.txt",
-            commits: [
-              { content: "A", date: "2023-03-06T20:31:17Z" },
-              {
-                content: "B",
-                date: "2023-03-06T21:08:52Z",
-                tags: %w[v3.1.0.beta1 beta latest-release],
-              },
-              { content: "C", date: "2023-03-06T22:48:29Z" },
-            ],
-          )
-
-          repo.create_branches("tests-passed")
-
-          @before_local_repo_clone.each { |callback| callback.call(repo) }
-        end
-
-      @local_git_repo = @remote_git_repo.create_local_clone(method: clone_method)
-      @after_local_repo_clone.each { |callback| callback.call(@remote_git_repo, @local_git_repo) }
-
-      @remote_git_repo.in_remote_repo { |git| git.call("log --pretty=oneline") }
     end
 
-    def add_new_commits(remote_repo, local_repo)
+    def add_new_commits(remote_repo)
       remote_repo.commit(
         filename: "foo.txt",
         commits: [
@@ -102,147 +156,69 @@ RSpec.describe DockerManager::GitRepo do
 
     shared_examples "common tests" do |shallow_clone|
       context "when tracking `tests-passed` branch" do
-        before do
-          @after_local_repo_clone << ->(remote_repo, local_repo) do
-            local_repo.checkout("tests-passed")
-          end
-        end
+        before { @after_local_repo_clone << ->(local_repo) { local_repo.checkout("tests-passed") } }
 
-        describe "#has_local_main?" do
-          context "with existing `main` branch" do
-            let(:initial_branch) { "main" }
+        context "with `master` as initial branch" do
+          let(:initial_branch) { "master" }
 
-            it "detects the branch" do
-              expect(repo.has_local_main?).to eq(true)
-            end
+          it "does not detect a local `main` branch" do
+            expect(repo.has_local_main?).to eq(false)
           end
 
-          context "with missing `main` branch" do
-            let(:initial_branch) { "master" }
+          context "when tracking `master`" do
+            before { @after_local_repo_clone << ->(local_repo) { local_repo.checkout("master") } }
 
-            it "doesn't detect the branch" do
-              expect(repo.has_local_main?).to eq(false)
-            end
-          end
-        end
-
-        describe "#tracking_ref" do
-          it "returns the correct remote branch" do
-            expect(repo.tracking_ref).to eq("origin/tests-passed")
-          end
-
-          context "with `master` as initial branch" do
-            let(:initial_branch) { "master" }
-
-            before do
-              @after_local_repo_clone << ->(remote_repo, local_repo) do
-                local_repo.checkout("master")
-              end
-            end
-
-            it "returns `origin/master` if a repo hasn't been renamed" do
+            it "returns `origin/master` if a repo hasn't been renamed", :aggregate_failures do
               expect(repo.tracking_ref).to eq("origin/master")
+              expect(repo.upstream_branch).to eq("origin/master")
             end
 
-            it "returns `origin/main` if a repo has been renamed but still tracks `master`" do
-              @after_local_repo_clone << ->(remote_repo, local_repo) do
+            it "returns `origin/main` for tracking_ref and `origin/master` for upstream_branch when renamed",
+               :aggregate_failures do
+              @after_remote_repo_clone << ->(remote_repo) do
                 remote_repo.rename_branch(old_name: "master", new_name: "main")
               end
 
               expect(repo.tracking_ref).to eq("origin/main")
-            end
-          end
-
-          context "with `main` as current local branch" do
-            before do
-              @after_local_repo_clone << ->(remote_repo, local_repo) { local_repo.checkout("main") }
-            end
-
-            it "returns `origin/main` if a repo points at `origin/main`" do
-              expect(repo.tracking_ref).to eq("origin/main")
+              expect(repo.upstream_branch).to eq("origin/master")
             end
           end
         end
 
-        describe "#upstream_branch" do
-          it "returns the correct branch name" do
-            expect(repo.upstream_branch).to eq("origin/tests-passed")
-          end
+        context "with `main` as current local branch" do
+          before { @after_local_repo_clone << ->(local_repo) { local_repo.checkout("main") } }
 
-          context "with `master` as initial branch" do
-            let(:initial_branch) { "master" }
-
-            before do
-              @after_local_repo_clone << ->(remote_repo, local_repo) do
-                local_repo.checkout("master")
-              end
-            end
-
-            it "returns `origin/master` if a repo hasn't been renamed" do
-              expect(repo.upstream_branch).to eq("origin/master")
-            end
-
-            it "returns `origin/master` if a repo has been renamed but still tracks `master`" do
-              @after_local_repo_clone << ->(remote_repo, local_repo) do
-                remote_repo.rename_branch(old_name: "master", new_name: "main")
-              end
-
-              expect(repo.upstream_branch).to eq("origin/master")
-            end
-          end
-
-          context "with `main` as current local branch" do
-            before do
-              @after_local_repo_clone << ->(remote_repo, local_repo) { local_repo.checkout("main") }
-            end
-
-            it "returns `origin/main` if a repo points at `origin/main`" do
-              expect(repo.upstream_branch).to eq("origin/main")
-            end
+          it "returns `origin/main` when pointing at `origin/main`", :aggregate_failures do
+            expect(repo.tracking_ref).to eq("origin/main")
+            expect(repo.upstream_branch).to eq("origin/main")
           end
         end
 
         describe "#upstream_branch_exist?" do
-          it "returns true when upstream branch exist" do
-            expect(repo.upstream_branch_exist?).to eq(true)
-          end
-
           it "returns false when upstream branch doesn't exist" do
-            @after_local_repo_clone << ->(remote_repo, local_repo) do
+            @after_remote_repo_clone << ->(remote_repo) do
               remote_repo.delete_branches("tests-passed")
             end
             expect(repo.upstream_branch_exist?).to eq(false)
           end
         end
 
-        describe "#detached_head?" do
-          it "returns false" do
-            expect(repo.detached_head?).to eq(false)
-          end
-        end
-
         context "when local clone and origin are the same" do
-          describe "#latest_local_commit" do
-            it "returns the correct commit hash" do
-              expect(repo.latest_local_commit).to eq("16a1d8111ff1eb6e8fc1d1b973b4fd92cacbebcc")
-            end
-          end
+          it "reports branch, commit, tag and status metadata", :aggregate_failures do
+            expect(repo.has_local_main?).to eq(true)
+            expect(repo.tracking_ref).to eq("origin/tests-passed")
+            expect(repo.upstream_branch).to eq("origin/tests-passed")
+            expect(repo.upstream_branch_exist?).to eq(true)
+            expect(repo.detached_head?).to eq(false)
+            expect(repo.latest_local_commit).to eq("16a1d8111ff1eb6e8fc1d1b973b4fd92cacbebcc")
+            expect(repo.latest_origin_commit).to eq("16a1d8111ff1eb6e8fc1d1b973b4fd92cacbebcc")
+            expect(repo.latest_local_commit_date).to eq("2023-03-06T22:48:29Z")
+            expect(repo.latest_origin_commit_date).to eq("2023-03-06T22:48:29Z")
+            expect(repo.commits_behind).to eq(0)
 
-          describe "#latest_origin_commit" do
-            it "returns the correct commit hash" do
-              expect(repo.latest_origin_commit).to eq("16a1d8111ff1eb6e8fc1d1b973b4fd92cacbebcc")
-            end
-          end
-
-          describe "#latest_local_commit_date" do
-            it "returns the correct commit date" do
-              expect(repo.latest_local_commit_date).to eq("2023-03-06T22:48:29Z")
-            end
-          end
-
-          describe "#latest_origin_commit_date" do
-            it "returns the correct commit date" do
-              expect(repo.latest_origin_commit_date).to eq("2023-03-06T22:48:29Z")
+            unless shallow_clone
+              expect(repo.latest_local_tag_version).to eq("latest-release +1")
+              expect(repo.latest_origin_tag_version).to eq("v3.1.0.beta1 +1")
             end
           end
 
@@ -253,52 +229,18 @@ RSpec.describe DockerManager::GitRepo do
               end
             end
 
-            describe "#latest_local_tag_version" do
-              it "returns nil as version" do
-                expect(repo.latest_local_tag_version).to be_nil
-              end
-            end
-
-            describe "#latest_origin_tag_version" do
-              it "returns nil as version" do
-                expect(repo.latest_origin_tag_version).to be_nil
-              end
-            end
-          end
-
-          context "with `beta`, `latest-release` and version tags on HEAD~1", if: !shallow_clone do
-            describe "#latest_local_tag_version" do
-              it "returns the correct version and ignores the `beta` tag" do
-                expect(repo.latest_local_tag_version).to eq("latest-release +1")
-              end
-            end
-
-            describe "#latest_origin_tag_version" do
-              it "returns the correct version and ignores the `beta` and `latest-release` tags" do
-                expect(repo.latest_origin_tag_version).to eq("v3.1.0.beta1 +1")
-              end
+            it "returns nil for local and origin tag versions", :aggregate_failures do
+              expect(repo.latest_local_tag_version).to be_nil
+              expect(repo.latest_origin_tag_version).to be_nil
             end
           end
 
           context "with `beta` and version tags on HEAD~1", if: !shallow_clone do
             before { @before_local_repo_clone << ->(repo) { repo.delete_tags("latest-release") } }
 
-            describe "#latest_local_tag_version" do
-              it "returns the correct version and ignores the `beta` tag" do
-                expect(repo.latest_local_tag_version).to eq("v3.1.0.beta1 +1")
-              end
-            end
-
-            describe "#latest_origin_tag_version" do
-              it "returns the correct version and ignores the `beta` tag" do
-                expect(repo.latest_origin_tag_version).to eq("v3.1.0.beta1 +1")
-              end
-            end
-          end
-
-          describe "#commits_behind" do
-            it "returns 0 because local and origin are the same" do
-              expect(repo.commits_behind).to eq(0)
+            it "returns the version tag and ignores `beta`", :aggregate_failures do
+              expect(repo.latest_local_tag_version).to eq("v3.1.0.beta1 +1")
+              expect(repo.latest_origin_tag_version).to eq("v3.1.0.beta1 +1")
             end
           end
 
@@ -311,46 +253,18 @@ RSpec.describe DockerManager::GitRepo do
         end
 
         context "when origin has new commits" do
-          before { @after_local_repo_clone << method(:add_new_commits) }
+          before { @after_remote_repo_clone << method(:add_new_commits) }
 
-          describe "#latest_local_commit" do
-            it "returns the correct commit hash" do
-              expect(repo.latest_local_commit).to eq("16a1d8111ff1eb6e8fc1d1b973b4fd92cacbebcc")
-            end
-          end
+          it "reports updated origin commits, dates, tags and commits behind",
+             :aggregate_failures do
+            expect(repo.latest_local_commit).to eq("16a1d8111ff1eb6e8fc1d1b973b4fd92cacbebcc")
+            expect(repo.latest_origin_commit).to eq("44b4ef6472e902d767335c4b19d47fd7a079d7c3")
+            expect(repo.latest_local_commit_date).to eq("2023-03-06T22:48:29Z")
+            expect(repo.latest_origin_commit_date).to eq("2023-03-07T15:22:23Z")
 
-          describe "#latest_origin_commit" do
-            it "returns the correct commit hash" do
-              expect(repo.latest_origin_commit).to eq("44b4ef6472e902d767335c4b19d47fd7a079d7c3")
-            end
-          end
-
-          describe "#latest_local_commit_date" do
-            it "returns the correct commit date" do
-              expect(repo.latest_local_commit_date).to eq("2023-03-06T22:48:29Z")
-            end
-          end
-
-          describe "#latest_origin_commit_date" do
-            it "returns the correct commit date" do
-              expect(repo.latest_origin_commit_date).to eq("2023-03-07T15:22:23Z")
-            end
-          end
-
-          describe "#latest_local_tag_version" do
-            it "returns the correct version", if: !shallow_clone do
+            unless shallow_clone
               expect(repo.latest_local_tag_version).to eq("v3.1.0.beta1 +1")
-            end
-          end
-
-          describe "#latest_origin_tag_version", if: !shallow_clone do
-            it "returns the correct version and ignores the `beta` and `latest-release` tags" do
               expect(repo.latest_origin_tag_version).to eq("v3.1.0.beta2 +1")
-            end
-          end
-
-          describe "#commits_behind" do
-            it "returns the correct number of commits", if: !shallow_clone do
               expect(repo.commits_behind).to eq(3)
             end
           end
@@ -368,7 +282,7 @@ RSpec.describe DockerManager::GitRepo do
 
       context "when tracking `beta` tag" do
         before do
-          @after_local_repo_clone << ->(remote_repo, local_repo) do
+          @after_local_repo_clone << ->(local_repo) do
             unless shallow_clone?
               local_repo.checkout("beta")
               # Mimics the behavior of `web.template.yml` where we store the value of the `$version` variable
@@ -379,89 +293,30 @@ RSpec.describe DockerManager::GitRepo do
           end
         end
 
-        describe "#has_local_main?" do
-          context "with existing `main` branch" do
-            let(:initial_branch) { "main" }
+        context "with missing `main` branch" do
+          let(:initial_branch) { "master" }
 
-            it "detects the branch" do
-              expect(repo.has_local_main?).to eq(true)
-            end
-          end
-
-          context "with missing `main` branch" do
-            let(:initial_branch) { "master" }
-
-            it "doesn't detect the branch" do
-              expect(repo.has_local_main?).to eq(false)
-            end
-          end
-        end
-
-        describe "#tracking_ref" do
-          it "returns the correct remote branch", if: !shallow_clone do
-            expect(repo.tracking_ref).to eq("beta")
-          end
-        end
-
-        describe "#upstream_branch" do
-          it "doesn't return a branch name", if: !shallow_clone do
-            expect(repo.upstream_branch).to be_nil
-          end
-        end
-
-        describe "#upstream_branch_exist?" do
-          it "returns false because we aren't tracking a branch", if: !shallow_clone do
-            expect(repo.upstream_branch_exist?).to eq(false)
-          end
-        end
-
-        describe "#detached_head?" do
-          it "returns true", if: !shallow_clone do
-            expect(repo.detached_head?).to eq(true)
+          it "doesn't detect the branch" do
+            expect(repo.has_local_main?).to eq(false)
           end
         end
 
         context "when local clone and origin are the same" do
-          describe "#latest_local_commit" do
-            it "returns the correct commit hash", if: !shallow_clone do
+          it "reports detached tag tracking metadata", :aggregate_failures do
+            expect(repo.has_local_main?).to eq(true)
+            expect(repo.commits_behind).to eq(0)
+
+            unless shallow_clone
+              expect(repo.tracking_ref).to eq("beta")
+              expect(repo.upstream_branch).to be_nil
+              expect(repo.upstream_branch_exist?).to eq(false)
+              expect(repo.detached_head?).to eq(true)
               expect(repo.latest_local_commit).to eq("e43b6978c22ea3aeafbcf96c6e4fff5af0b7da29")
-            end
-          end
-
-          describe "#latest_origin_commit" do
-            it "returns the correct commit hash", if: !shallow_clone do
               expect(repo.latest_origin_commit).to eq("e43b6978c22ea3aeafbcf96c6e4fff5af0b7da29")
-            end
-          end
-
-          describe "#latest_local_commit_date" do
-            it "returns the correct commit date", if: !shallow_clone do
               expect(repo.latest_local_commit_date).to eq("2023-03-06T21:08:52Z")
-            end
-          end
-
-          describe "#latest_origin_commit_date" do
-            it "returns the correct commit date", if: !shallow_clone do
               expect(repo.latest_origin_commit_date).to eq("2023-03-06T21:08:52Z")
-            end
-          end
-
-          describe "#latest_local_tag_version" do
-            it "returns the correct version and ignores the `beta` tag", if: !shallow_clone do
               expect(repo.latest_local_tag_version).to eq("latest-release")
-            end
-          end
-
-          describe "#latest_origin_tag_version" do
-            it "returns the correct version and ignores the `beta` and `latest-release` tags",
-               if: !shallow_clone do
               expect(repo.latest_origin_tag_version).to eq("v3.1.0.beta1")
-            end
-          end
-
-          describe "#commits_behind" do
-            it "returns 0 because local and origin are the same" do
-              expect(repo.commits_behind).to eq(0)
             end
           end
 
@@ -474,48 +329,18 @@ RSpec.describe DockerManager::GitRepo do
         end
 
         context "when origin has new commits" do
-          before { @after_local_repo_clone << method(:add_new_commits) }
+          before { @after_remote_repo_clone << method(:add_new_commits) }
 
-          describe "#latest_local_commit" do
-            it "returns the correct commit hash", if: !shallow_clone do
-              expect(repo.latest_local_commit).to eq("e43b6978c22ea3aeafbcf96c6e4fff5af0b7da29")
-            end
-          end
-
-          describe "#latest_origin_commit" do
-            it "returns the correct commit hash", if: !shallow_clone do
-              expect(repo.latest_origin_commit).to eq("bebd76be58db951fac6abc8d4d0746951fcd1082")
-            end
-          end
-
-          describe "#latest_local_commit_date" do
-            it "returns the correct commit date", if: !shallow_clone do
-              expect(repo.latest_local_commit_date).to eq("2023-03-06T21:08:52Z")
-            end
-          end
-
-          describe "#latest_origin_commit_date" do
-            it "returns the correct commit date", if: !shallow_clone do
-              expect(repo.latest_origin_commit_date).to eq("2023-03-07T12:58:29Z")
-            end
-          end
-
-          describe "#latest_local_tag_version" do
-            it "returns the correct version", if: !shallow_clone do
-              expect(repo.latest_local_tag_version).to eq("v3.1.0.beta1")
-            end
-          end
-
-          describe "#latest_origin_tag_version" do
-            it "returns the correct version", if: !shallow_clone do
-              expect(repo.latest_origin_tag_version).to eq("v3.1.0.beta2")
-            end
-          end
-
-          describe "#commits_behind" do
-            it "returns the correct number of commits", if: !shallow_clone do
-              expect(repo.commits_behind).to eq(3)
-            end
+          it "reports updated tag commits, dates, versions and commits behind",
+             :aggregate_failures,
+             if: !shallow_clone do
+            expect(repo.latest_local_commit).to eq("e43b6978c22ea3aeafbcf96c6e4fff5af0b7da29")
+            expect(repo.latest_origin_commit).to eq("bebd76be58db951fac6abc8d4d0746951fcd1082")
+            expect(repo.latest_local_commit_date).to eq("2023-03-06T21:08:52Z")
+            expect(repo.latest_origin_commit_date).to eq("2023-03-07T12:58:29Z")
+            expect(repo.latest_local_tag_version).to eq("v3.1.0.beta1")
+            expect(repo.latest_origin_tag_version).to eq("v3.1.0.beta2")
+            expect(repo.commits_behind).to eq(3)
           end
 
           describe "#update_remote!" do
@@ -535,8 +360,8 @@ RSpec.describe DockerManager::GitRepo do
             repo.delete_tags("beta")
             repo.create_branches("beta")
           end
-          @after_local_repo_clone << ->(remote_repo, local_repo) do
-            local_repo.checkout("beta")
+          @after_local_repo_clone << ->(local_repo) { local_repo.checkout("beta") }
+          @after_remote_repo_clone << ->(remote_repo) do
             remote_repo.delete_branches("beta")
             remote_repo.in_working_directory do |git|
               git.call("tag -m 'latest beta release' -a beta latest-release^{}")
@@ -545,86 +370,33 @@ RSpec.describe DockerManager::GitRepo do
           end
         end
 
-        describe "#latest_local_commit" do
-          it "returns the correct commit hash" do
-            expect(repo.latest_local_commit).to eq("16a1d8111ff1eb6e8fc1d1b973b4fd92cacbebcc")
-          end
-        end
+        it "handles missing upstream branch metadata", :aggregate_failures do
+          expect(repo.latest_local_commit).to eq("16a1d8111ff1eb6e8fc1d1b973b4fd92cacbebcc")
+          expect(repo.latest_local_commit_date).to eq("2023-03-06T22:48:29Z")
+          expect(repo.latest_origin_tag_version).to be_nil
+          expect(repo.commits_behind).to eq(0)
 
-        describe "#latest_origin_commit" do
-          it "returns the correct commit hash", if: !shallow_clone do
+          unless shallow_clone
             expect(repo.latest_origin_commit).to be_nil
-          end
-        end
-
-        describe "#latest_local_commit_date" do
-          it "returns the correct commit date" do
-            expect(repo.latest_local_commit_date).to eq("2023-03-06T22:48:29Z")
-          end
-        end
-
-        describe "#latest_origin_commit_date" do
-          it "returns the correct commit date", if: !shallow_clone do
             expect(repo.latest_origin_commit_date).to be_nil
-          end
-        end
-
-        describe "#latest_local_tag_version" do
-          it "returns the correct version", if: !shallow_clone do
             expect(repo.latest_local_tag_version).to eq("latest-release +1")
-          end
-        end
-
-        describe "#latest_origin_tag_version" do
-          it "returns the correct version and ignores the `beta` and `latest-release` tags" do
-            expect(repo.latest_origin_tag_version).to be_nil
-          end
-        end
-
-        describe "#commits_behind" do
-          it "returns the correct number of commits" do
-            expect(repo.commits_behind).to eq(0)
           end
         end
       end
 
       describe "#url" do
-        before do
-          @skip_update_remote = true
-          @after_local_repo_clone << ->(remote_repo, local_repo) do
-            local_repo.git("remote set-url origin #{remote_url}")
-          end
-        end
+        before { @skip_update_remote = true }
 
-        context "with GitHub HTTPS URL" do
-          let(:remote_url) { "https://github.com/discourse/example.git" }
-
-          it "returns the unmodified URL" do
-            expect(repo.url).to eq("https://github.com/discourse/example.git")
-          end
-        end
-
-        context "with GitHub SSH URL" do
-          let(:remote_url) { "git@github.com:discourse/example.git" }
-
-          it "returns a HTTPS URL" do
-            expect(repo.url).to eq("https://github.com/discourse/example.git")
-          end
-        end
-
-        context "with a different HTTPS URL" do
-          let(:remote_url) { "https://example.com/discourse.git" }
-
-          it "returns the unmodified URL" do
-            expect(repo.url).to eq("https://example.com/discourse.git")
-          end
-        end
-
-        context "with a different SSH URL" do
-          let(:remote_url) { "git@example.com:discourse.git" }
-
-          it "returns the unmodified URL" do
-            expect(repo.url).to eq("git@example.com:discourse.git")
+        it "normalizes GitHub SSH URLs and leaves other URLs unmodified", :aggregate_failures do
+          {
+            "https://github.com/discourse/example.git" =>
+              "https://github.com/discourse/example.git",
+            "git@github.com:discourse/example.git" => "https://github.com/discourse/example.git",
+            "https://example.com/discourse.git" => "https://example.com/discourse.git",
+            "git@example.com:discourse.git" => "git@example.com:discourse.git",
+          }.each do |remote_url, expected_url|
+            shared_local_repo.git("remote set-url origin #{remote_url}")
+            expect(described_class.new(shared_local_repo.path).url).to eq(expected_url)
           end
         end
       end
