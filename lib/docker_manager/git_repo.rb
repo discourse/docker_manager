@@ -116,6 +116,17 @@ class DockerManager::GitRepo
     run("branch --show-current").blank?
   end
 
+  def core?
+    path == Rails.root.to_s
+  end
+
+  # Paths changed between `commit` and HEAD, or nil when git cannot tell.
+  def changed_files(commit)
+    return if commit.blank?
+    output = run("diff --name-only #{commit} HEAD")
+    output&.split("\n")
+  end
+
   protected
 
   def shallow_clone?

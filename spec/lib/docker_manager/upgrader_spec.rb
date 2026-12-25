@@ -22,6 +22,8 @@ RSpec.describe DockerManager::Upgrader do
       upstream_branch: "origin/main",
       has_local_main?: true,
       detached_head?: false,
+      core?: true,
+      changed_files: [],
     )
   end
 
@@ -49,6 +51,24 @@ RSpec.describe DockerManager::Upgrader do
     end
   end
 
+  describe ".available_memory" do
+    it "reads MemAvailable from /proc/meminfo" do
+      allow(File).to receive(:read).and_call_original
+      allow(File).to receive(:read).with("/proc/meminfo").and_return(
+        "MemTotal:        3995632 kB\nMemAvailable:    1992604 kB\n",
+      )
+
+      expect(described_class.available_memory).to eq(1_992_604 * 1024)
+    end
+
+    it "is nil where there is no /proc/meminfo" do
+      allow(File).to receive(:read).and_call_original
+      allow(File).to receive(:read).with("/proc/meminfo").and_raise(Errno::ENOENT)
+
+      expect(described_class.available_memory).to be_nil
+    end
+  end
+
   describe "#upgrade" do
     let(:launcher_pid) { 1000 }
     let(:master_pid) { 1001 }
@@ -58,6 +78,7 @@ RSpec.describe DockerManager::Upgrader do
       allow_any_instance_of(Kernel).to receive(:`).with(/pgrep/).and_return("")
       allow(Open3).to receive(:popen2e).and_yield([], [], OpenStruct.new(value: 0))
       allow(DockerManager::BaseImage).to receive(:outdated?).and_return(false)
+      allow(described_class).to receive(:available_memory).and_return(512.megabytes)
       allow(upgrader.web_server).to receive_messages(
         launcher_pid:,
         master_pid:,
@@ -236,6 +257,143 @@ RSpec.describe DockerManager::Upgrader do
           a_kind_of(Hash),
           /git -c advice.detachedHead=false checkout/,
         )
+      end
+    end
+
+    context "when there is enough memory to build alongside the web server" do
+      before { allow(described_class).to receive(:available_memory).and_return(4.gigabytes) }
+
+      it "keeps every worker running and restarts only to load the new code" do
+        upgrader.upgrade
+        expect(upgrader.web_server).not_to have_received(:scale_down_workers)
+        expect(upgrader.web_server).to have_received(:reload).once
+        expect(Open3).to have_received(:popen2e).with(
+          a_kind_of(Hash),
+          /rake themes:update assets:precompile/,
+        )
+      end
+    end
+
+    context "when available memory cannot be read" do
+      before { allow(described_class).to receive(:available_memory).and_return(nil) }
+
+      it "frees memory before building, as before" do
+        upgrader.upgrade
+        expect(upgrader.web_server).to have_received(:scale_down_workers).with(2)
+        expect(upgrader.web_server).to have_received(:reload).twice
+      end
+    end
+
+    context "when upgrading a plugin" do
+      let(:repo_path) { "#{Rails.root}/plugins/discourse-example" }
+
+      before { allow(repo).to receive_messages(name: "discourse-example", core?: false) }
+
+      def ran?(command)
+        expect(Open3).to have_received(:popen2e).with(a_kind_of(Hash), command)
+      end
+
+      def skipped?(command)
+        expect(Open3).not_to have_received(:popen2e).with(a_kind_of(Hash), command)
+      end
+
+      context "when only server code changed" do
+        before do
+          allow(repo).to receive(:changed_files).with("2025.12").and_return(
+            %w[
+              app/controllers/discourse_example/things_controller.rb
+              app/views/discourse_example/things/show.html.erb
+              lib/discourse_example/engine.rb
+              config/routes.rb
+              config/settings.yml
+              config/locales/server.en.yml
+              db/migrate/20261223000000_add_things.rb
+              spec/requests/things_spec.rb
+              README.md
+            ],
+          )
+        end
+
+        it "migrates and restarts without building anything" do
+          upgrader.upgrade
+
+          ran?(/git reset --hard/)
+          ran?(/rake plugin:pull_compatible_all/)
+          ran?(/SKIP_POST_DEPLOYMENT_MIGRATIONS=1 bundle exec rake multisite:migrate/)
+          ran?(/bundle exec rake themes:update 2>&1\z/)
+          ran?(/&& bundle exec rake multisite:migrate 2>&1\z/)
+          skipped?(/bundle install/)
+          skipped?(/pnpm install/)
+          skipped?(/assets:precompile/)
+          skipped?(/assets:flush_sw/)
+          expect(upgrader.find_logs).to include("Only server code changed")
+          expect(upgrader.last_status).to eq("complete")
+        end
+
+        it "restarts once and keeps every worker running" do
+          upgrader.upgrade
+          expect(upgrader.web_server).not_to have_received(:scale_down_workers)
+          expect(upgrader.web_server).to have_received(:reload).once
+        end
+
+        it "settles compatible plugin versions before reading what changed" do
+          upgrader.upgrade
+          expect(Open3).to have_received(:popen2e).with(
+            a_kind_of(Hash),
+            /rake plugin:pull_compatible_all/,
+          ).ordered
+          expect(repo).to have_received(:changed_files).ordered
+        end
+      end
+
+      {
+        "a stylesheet" => "assets/stylesheets/common/things.scss",
+        "admin JavaScript" => "admin/assets/javascripts/admin/routes/things.js",
+        "plugin.rb" => "plugin.rb",
+        "client translations" => "config/locales/client.en.yml",
+        "a QUnit test" => "test/javascripts/acceptance/things-test.js",
+        "package.json" => "package.json",
+      }.each do |description, file|
+        context "when #{description} changed" do
+          before do
+            allow(repo).to receive(:changed_files).and_return(["app/models/thing.rb", file])
+          end
+
+          it "builds as usual" do
+            upgrader.upgrade
+            ran?(/bundle install/)
+            ran?(/pnpm install/)
+            ran?(/rake themes:update assets:precompile/)
+            ran?(/assets:flush_sw/)
+          end
+        end
+      end
+
+      context "when git cannot list what changed" do
+        before { allow(repo).to receive(:changed_files).and_return(nil) }
+
+        it "builds as usual" do
+          upgrader.upgrade
+          ran?(/rake themes:update assets:precompile/)
+        end
+      end
+
+      context "when the fast path fails" do
+        before do
+          allow(repo).to receive(:changed_files).and_return(["app/models/thing.rb"])
+          allow(Open3).to receive(:popen2e).with(
+            a_kind_of(Hash),
+            /SKIP_POST_DEPLOYMENT_MIGRATIONS=1/,
+          ).and_raise(RuntimeError)
+        end
+
+        it "fails without scaling workers it never stopped" do
+          expect {
+            expect { upgrader.upgrade }.to output(/FAILED TO UPGRADE/).to_stderr
+          }.to raise_error(RuntimeError)
+          expect(upgrader.last_status).to eq("failed")
+          expect(upgrader.web_server).not_to have_received(:scale_up_workers)
+        end
       end
     end
 
