@@ -40,4 +40,16 @@ RSpec.describe DockerManager::UnicornAdapter do
       expect(adapter.master_pid).to eq(5678)
     end
   end
+
+  describe "#old_code_pids" do
+    before do
+      allow_any_instance_of(Kernel).to receive(:`).with('pgrep -f "^unicorn master -E"').and_return(
+        "5678\n",
+      )
+    end
+
+    it "returns the master, which exits once the new one is up" do
+      expect(adapter.old_code_pids).to eq([5678])
+    end
+  end
 end

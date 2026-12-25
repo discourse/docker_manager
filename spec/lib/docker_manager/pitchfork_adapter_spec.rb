@@ -40,4 +40,19 @@ RSpec.describe DockerManager::PitchforkAdapter do
       expect(adapter.master_pid).to eq(5678)
     end
   end
+
+  describe "#old_code_pids" do
+    before do
+      allow_any_instance_of(Kernel).to receive(:`).with('pgrep -f "^pitchfork monitor"').and_return(
+        "5678\n",
+      )
+      allow_any_instance_of(Kernel).to receive(:`).with("pgrep -P 5678").and_return(
+        "5680\n5690\n5701\n5702\n",
+      )
+    end
+
+    it "returns the monitor's children, which a hot restart replaces" do
+      expect(adapter.old_code_pids).to eq([5680, 5690, 5701, 5702])
+    end
+  end
 end
