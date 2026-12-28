@@ -67,7 +67,7 @@ class DockerManager::Upgrader
       web_server.scale_down_workers(num_workers_spun_down)
     end
 
-    # HEAD@{upstream} is just a fancy way how to say origin/main (in normal case)
+    # HEAD@{upstream} is just a fancy way to say origin/main (in normal case)
     # see http://stackoverflow.com/a/12699604/84283
     @repos.each_with_index do |repo, index|
       # We automatically handle renames from `master` -> `main`
@@ -103,7 +103,7 @@ class DockerManager::Upgrader
     begin
       run("LOAD_PLUGINS=0 bundle exec rake plugin:pull_compatible_all")
     rescue RuntimeError
-      log "Unable checkout compatible plugin versions"
+      log "Unable to check out compatible plugin versions"
     end
     percent(30)
     run("SKIP_POST_DEPLOYMENT_MIGRATIONS=1 bundle exec rake multisite:migrate")
